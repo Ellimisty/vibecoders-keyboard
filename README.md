@@ -16,7 +16,7 @@ You can also double-click `target\release\vibe-phrase-pad.exe` after building it
 1. Click the input box where the text should go (browser chat, IDE prompt, terminal input, and so on).
 2. Click a phrase button in Vibe Phrase Pad.
 
-The pad is always topmost and non-activating: clicking a button should not steal focus from the target input box. Text is injected with Windows Unicode keyboard input events; the clipboard is not read or overwritten.
+The pad is always topmost, resizable, and non-activating: clicking a button should not steal focus from the target input box. Its title-bar minimize button and taskbar icon let it be minimized and restored. Text is injected with Windows Unicode keyboard input events; the clipboard is not read or overwritten.
 
 ## Customize phrases
 
@@ -49,7 +49,7 @@ cargo build
 cargo run --example injection_smoke
 ```
 
-The smoke example temporarily creates its own target edit window and verifies phrase injection, focus retention, reload, and undo.
+The smoke example temporarily creates its own target edit window and verifies phrase injection, focus retention, resizing, minimize/restore, reload, and undo.
 
 ## Limitations
 

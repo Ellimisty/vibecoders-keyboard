@@ -6,7 +6,7 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -117,18 +117,93 @@ fn run_smoke_test(store_dir: &Path) -> Result<(), Box<dyn Error>> {
     let undo = wait_for_button(pad, "Undo edit", Duration::from_secs(3))
         .ok_or("Undo edit button did not appear")?;
     click_button(undo);
-    if wait_for_button(pad, EXPECTED_PHRASE, Duration::from_secs(3)).is_none() {
+    let restored_button = wait_for_button(pad, EXPECTED_PHRASE, Duration::from_secs(3));
+    let Some(restored_button) = restored_button else {
         let _ = unsafe { DestroyWindow(target) };
         return Err("undo did not restore the original phrase button".into());
-    }
+    };
 
+    let window_result = verify_window_behavior(pad, restored_button);
     let _ = unsafe { DestroyWindow(target) };
     pump_messages();
+    window_result?;
 
     println!(
-        "injection smoke test passed: injection, no-focus-change, reload, and undo all verified"
+        "injection smoke test passed: injection, no-focus-change, resize, minimize/restore, reload, and undo all verified"
     );
     Ok(())
+}
+
+fn verify_window_behavior(pad: HWND, button: HWND) -> Result<(), Box<dyn Error>> {
+    let style = unsafe { GetWindowLongPtrW(pad, GWL_STYLE) } as u32;
+    if style & WS_THICKFRAME.0 == 0 || style & WS_MINIMIZEBOX.0 == 0 {
+        return Err("pad window is missing its resize border or minimize box".into());
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(pad, GWL_EXSTYLE) } as u32;
+    if ex_style & WS_EX_APPWINDOW.0 == 0
+        || ex_style & WS_EX_NOACTIVATE.0 == 0
+        || ex_style & WS_EX_TOOLWINDOW.0 != 0
+    {
+        return Err("pad window is missing taskbar restore or no-activate behavior".into());
+    }
+
+    let original_width = window_rect(button)?.right - window_rect(button)?.left;
+    unsafe {
+        SetWindowPos(
+            pad,
+            None,
+            0,
+            0,
+            820,
+            460,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    sleep(Duration::from_millis(100));
+    pump_messages();
+    let resized = window_rect(button)?;
+    if resized.right - resized.left <= original_width {
+        return Err("resizing the pad did not resize/reposition its phrase buttons".into());
+    }
+
+    unsafe {
+        let _ = ShowWindow(pad, SW_MINIMIZE);
+    }
+    if !wait_until(
+        || unsafe { IsIconic(pad) }.as_bool(),
+        Duration::from_secs(3),
+    ) {
+        return Err("pad window did not minimize".into());
+    }
+    unsafe {
+        let _ = ShowWindow(pad, SW_RESTORE);
+    }
+    if !wait_until(
+        || !unsafe { IsIconic(pad) }.as_bool(),
+        Duration::from_secs(3),
+    ) {
+        return Err("pad window did not restore from minimized state".into());
+    }
+
+    Ok(())
+}
+
+fn window_rect(hwnd: HWND) -> windows::core::Result<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect)? };
+    Ok(rect)
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        pump_messages();
+        if condition() {
+            return true;
+        }
+        sleep(Duration::from_millis(40));
+    }
+    false
 }
 
 fn click_button(button: HWND) {

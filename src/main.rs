@@ -26,11 +26,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const CLIENT_WIDTH: i32 = 640;
+const MIN_CLIENT_WIDTH: i32 = 440;
+const DEFAULT_BUTTON_HEIGHT: i32 = 42;
+const MIN_BUTTON_HEIGHT: i32 = 30;
 const GRID_COLUMNS: usize = 3;
 const ID_EDIT: usize = 10;
 const ID_RELOAD: usize = 11;
 const ID_UNDO: usize = 12;
 const ID_STATUS: usize = 13;
+const ID_HEADER: usize = 14;
 const ID_PHRASE_BASE: usize = 1000;
 const WM_REBUILD: u32 = WM_APP + 1;
 
@@ -86,12 +90,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let store = PhraseStore::open()?;
     let phrases = store.load()?;
     let initial_dpi = unsafe { GetDpiForSystem() }.max(96);
-    let initial_layout = compute_layout(phrases.len(), initial_dpi);
-    let (width, height) = window_size_for_client(
-        initial_layout.client_width,
-        initial_layout.client_height,
-        initial_dpi,
-    )?;
+    let (client_width, client_height) = default_client_size(phrases.len(), initial_dpi);
+    let (width, height) = window_size_for_client(client_width, client_height, initial_dpi)?;
     let state = Box::new(AppState::new(instance, store, phrases));
     let state_ptr = Box::into_raw(state);
 
@@ -154,11 +154,18 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main_style() -> WINDOW_STYLE {
-    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0)
+    WINDOW_STYLE(
+        WS_OVERLAPPED.0
+            | WS_CAPTION.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_THICKFRAME.0
+            | WS_CLIPCHILDREN.0,
+    )
 }
 
 fn main_ex_style() -> WINDOW_EX_STYLE {
-    WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+    WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0)
 }
 
 unsafe extern "system" fn window_proc(
@@ -204,6 +211,27 @@ unsafe extern "system" fn window_proc(
                 unsafe {
                     rebuild_controls(hwnd, &mut *state);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if wparam.0 != SIZE_MINIMIZED as usize {
+                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState };
+                if !state.is_null() {
+                    unsafe {
+                        layout_controls(hwnd, &mut *state);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState };
+            if state.is_null() {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            unsafe {
+                apply_min_track_size(hwnd, &*state, lparam);
             }
             LRESULT(0)
         }
@@ -315,8 +343,7 @@ fn rebuild_controls(hwnd: HWND, state: &mut AppState) {
     clear_controls(state);
 
     let dpi = window_dpi(hwnd);
-    let layout = compute_layout(state.phrases.len(), dpi);
-    resize_client(hwnd, layout.client_width, layout.client_height);
+    ensure_minimum_client_size(hwnd, state.phrases.len(), dpi);
 
     if let Ok(control) = create_control(
         hwnd,
@@ -324,31 +351,27 @@ fn rebuild_controls(hwnd: HWND, state: &mut AppState) {
         w!("STATIC"),
         "Click target input, then click a phrase. Topmost pad; clicks do not steal focus.",
         0,
-        layout.margin,
-        layout.margin,
-        layout.client_width - layout.margin * 2,
-        layout.header_height,
-        ID_STATUS + 100,
+        0,
+        0,
+        1,
+        1,
+        ID_HEADER,
         state.font,
     ) {
         state.controls.push(control);
     }
 
     for (index, phrase) in state.phrases.iter().enumerate() {
-        let row = index / GRID_COLUMNS;
-        let column = index % GRID_COLUMNS;
-        let x = layout.margin + column as i32 * (layout.button_width + layout.gap);
-        let y = layout.grid_top + row as i32 * (layout.button_height + layout.gap);
         if let Ok(control) = create_control(
             hwnd,
             state.instance,
             w!("BUTTON"),
             phrase,
             BS_MULTILINE as u32,
-            x,
-            y,
-            layout.button_width,
-            layout.button_height,
+            0,
+            0,
+            1,
+            1,
             ID_PHRASE_BASE + index,
             state.font,
         ) {
@@ -356,9 +379,6 @@ fn rebuild_controls(hwnd: HWND, state: &mut AppState) {
         }
     }
 
-    let action_width = scale(88, dpi);
-    let action_height = layout.footer_height;
-    let mut x = layout.margin;
     for (id, text) in [
         (ID_EDIT, "Edit phrases"),
         (ID_RELOAD, "Reload phrases"),
@@ -370,36 +390,35 @@ fn rebuild_controls(hwnd: HWND, state: &mut AppState) {
             w!("BUTTON"),
             text,
             0,
-            x,
-            layout.footer_y,
-            action_width,
-            action_height,
+            0,
+            0,
+            1,
+            1,
             id,
             state.font,
         ) {
             state.controls.push(control);
         }
-        x += action_width + layout.gap;
     }
 
-    let status_x = x;
-    let status_width = (layout.client_width - layout.margin - status_x).max(scale(120, dpi));
     if let Ok(control) = create_control(
         hwnd,
         state.instance,
         w!("STATIC"),
         &state.status_text,
         0,
-        status_x,
-        layout.footer_y,
-        status_width,
-        action_height,
+        0,
+        0,
+        1,
+        1,
         ID_STATUS,
         state.font,
     ) {
         state.status_hwnd = control;
         state.controls.push(control);
     }
+
+    layout_controls(hwnd, state);
 }
 
 fn clear_controls(state: &mut AppState) {
@@ -409,6 +428,86 @@ fn clear_controls(state: &mut AppState) {
         }
     }
     state.status_hwnd = HWND(ptr::null_mut());
+}
+
+fn layout_controls(hwnd: HWND, state: &mut AppState) {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return;
+    }
+
+    let client_width = client.right - client.left;
+    let client_height = client.bottom - client.top;
+    if client_width <= 0 || client_height <= 0 {
+        return;
+    }
+
+    let dpi = window_dpi(hwnd);
+    let margin = scale(12, dpi);
+    let gap = scale(8, dpi);
+    let header_height = scale(22, dpi);
+    let footer_height = scale(32, dpi);
+    let content_width = (client_width - margin * 2).max(1);
+    let button_width =
+        (content_width - gap * (GRID_COLUMNS as i32 - 1)).max(1) / GRID_COLUMNS as i32;
+    let footer_y = client_height - margin - footer_height;
+    let grid_top = margin + header_height + gap;
+    let grid_height = (footer_y - gap - grid_top).max(1);
+    let rows = state.phrases.len().div_ceil(GRID_COLUMNS) as i32;
+    let button_height = if rows == 0 {
+        scale(DEFAULT_BUTTON_HEIGHT, dpi)
+    } else {
+        (grid_height - gap * (rows - 1)).max(1) / rows
+    };
+    let action_width = scale(88, dpi);
+
+    for control in state.controls.iter().copied() {
+        if control.is_invalid() {
+            continue;
+        }
+        let control_id = unsafe { GetWindowLongPtrW(control, GWL_ID) } as usize;
+        let position = if control_id == ID_HEADER {
+            Some((margin, margin, content_width, header_height))
+        } else if control_id >= ID_PHRASE_BASE {
+            let index = control_id - ID_PHRASE_BASE;
+            let row = index / GRID_COLUMNS;
+            let column = index % GRID_COLUMNS;
+            Some((
+                margin + column as i32 * (button_width + gap),
+                grid_top + row as i32 * (button_height + gap),
+                button_width,
+                button_height,
+            ))
+        } else {
+            match control_id {
+                ID_EDIT | ID_RELOAD | ID_UNDO => {
+                    let column = control_id - ID_EDIT;
+                    Some((
+                        margin + column as i32 * (action_width + gap),
+                        footer_y,
+                        action_width,
+                        footer_height,
+                    ))
+                }
+                ID_STATUS => {
+                    let x = margin + 3 * (action_width + gap);
+                    Some((
+                        x,
+                        footer_y,
+                        (client_width - margin - x).max(scale(80, dpi)),
+                        footer_height,
+                    ))
+                }
+                _ => None,
+            }
+        };
+
+        if let Some((x, y, width, height)) = position {
+            unsafe {
+                let _ = MoveWindow(control, x, y, width, height, true);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,50 +596,69 @@ fn adjust_window_rect(rect: &mut RECT, dpi: u32) -> windows::core::Result<()> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Layout {
-    client_width: i32,
-    client_height: i32,
-    margin: i32,
-    gap: i32,
-    header_height: i32,
-    grid_top: i32,
-    button_width: i32,
-    button_height: i32,
-    footer_y: i32,
-    footer_height: i32,
+fn default_client_size(phrase_count: usize, dpi: u32) -> (i32, i32) {
+    client_size_for_button_height(phrase_count, dpi, DEFAULT_BUTTON_HEIGHT)
 }
 
-fn compute_layout(phrase_count: usize, dpi: u32) -> Layout {
+fn minimum_client_size(phrase_count: usize, dpi: u32) -> (i32, i32) {
+    (
+        scale(MIN_CLIENT_WIDTH, dpi),
+        client_size_for_button_height(phrase_count, dpi, MIN_BUTTON_HEIGHT).1,
+    )
+}
+
+fn client_size_for_button_height(phrase_count: usize, dpi: u32, button_height: i32) -> (i32, i32) {
     let margin = scale(12, dpi);
     let gap = scale(8, dpi);
     let header_height = scale(22, dpi);
-    let client_width = scale(CLIENT_WIDTH, dpi);
-    let content_width = client_width - margin * 2;
-    let button_width = (content_width - gap * (GRID_COLUMNS as i32 - 1)) / GRID_COLUMNS as i32;
-    let button_height = scale(42, dpi);
+    let footer_height = scale(32, dpi);
     let rows = phrase_count.div_ceil(GRID_COLUMNS) as i32;
     let grid_top = margin + header_height + gap;
-    let footer_y = grid_top
-        + if rows == 0 {
-            0
-        } else {
-            rows * (button_height + gap)
-        };
-    let footer_height = scale(32, dpi);
-    let client_height = footer_y + footer_height + margin;
+    let grid_height = if rows == 0 {
+        0
+    } else {
+        rows * (scale(button_height, dpi) + gap)
+    };
+    let client_height = (grid_top + grid_height + footer_height + margin).max(scale(180, dpi));
+    (scale(CLIENT_WIDTH, dpi), client_height)
+}
 
-    Layout {
-        client_width,
-        client_height,
-        margin,
-        gap,
-        header_height,
-        grid_top,
-        button_width,
-        button_height,
-        footer_y,
-        footer_height,
+fn ensure_minimum_client_size(hwnd: HWND, phrase_count: usize, dpi: u32) {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return;
+    }
+
+    let (min_width, min_height) = minimum_client_size(phrase_count, dpi);
+    let client_width = client.right - client.left;
+    let client_height = client.bottom - client.top;
+    if client_width < min_width || client_height < min_height {
+        resize_client(
+            hwnd,
+            client_width.max(min_width),
+            client_height.max(min_height),
+        );
+    }
+}
+
+fn apply_min_track_size(hwnd: HWND, state: &AppState, lparam: LPARAM) {
+    let minmax = lparam.0 as *mut MINMAXINFO;
+    if minmax.is_null() {
+        return;
+    }
+
+    let (min_width, min_height) = minimum_client_size(state.phrases.len(), window_dpi(hwnd));
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: min_width,
+        bottom: min_height,
+    };
+    if adjust_window_rect(&mut rect, window_dpi(hwnd)).is_ok() {
+        unsafe {
+            (*minmax).ptMinTrackSize.x = rect.right - rect.left;
+            (*minmax).ptMinTrackSize.y = rect.bottom - rect.top;
+        }
     }
 }
 
